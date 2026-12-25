@@ -7,6 +7,7 @@ package ringbuffer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -298,17 +299,14 @@ func (r *RingBuffer) copyFromBuffer(dst []byte) int {
 	var n int
 	if r.w > r.r {
 		n = r.w - r.r
-		if n > len(dst) {
-			n = len(dst)
-		}
+		n = min(n, len(dst))
+
 		copy(dst, r.buf[r.r:r.r+n])
 		return n
 	}
 
 	n = r.size - r.r + r.w
-	if n > len(dst) {
-		n = len(dst)
-	}
+	n = min(n, len(dst))
 
 	if r.r+n <= r.size {
 		copy(dst, r.buf[r.r:r.r+n])
@@ -468,6 +466,46 @@ func (r *RingBuffer) Write(p []byte) (n int, err error) {
 	}
 
 	return wrote, r.setErr(err, true)
+}
+
+// Grow the buffer grow the current buffer by creating a new one and moving the data.
+// Calling Grow will unblock writes
+func (r *RingBuffer) Grow(n int) {
+	r.mu.Lock()
+	r.grow(n)
+	r.mu.Unlock()
+}
+
+func (r *RingBuffer) grow(n int) {
+	if n <= 0 {
+		return
+	}
+	length := r.length()
+	newSize := r.size + n
+	newBuf := make([]byte, newSize)
+
+	if length > 0 {
+		if r.isFull {
+			k := copy(newBuf, r.buf[r.r:r.size])
+			copy(newBuf[k:], r.buf[:r.r])
+		} else if r.w > r.r {
+			copy(newBuf, r.buf[r.r:r.w])
+		} else {
+			k := copy(newBuf, r.buf[r.r:r.size])
+			copy(newBuf[k:], r.buf[:r.w])
+		}
+	}
+
+	r.buf = newBuf
+	r.size = newSize
+	r.r = 0
+	r.w = length
+
+	r.isFull = length == newSize
+	if r.block && r.readCond != nil {
+		r.readCond.Broadcast()
+	}
+
 }
 
 // waitWrite will wait for a write event.
@@ -1225,10 +1263,7 @@ func (r *RingBuffer) PeekAt(off int, p []byte) (n int, err error) {
 		return 0, nil
 	}
 
-	n = held - off
-	if n > len(p) {
-		n = len(p)
-	}
+	n = min(held-off, len(p))
 
 	start := r.r + off
 	if start >= r.size {

@@ -2366,3 +2366,183 @@ func TestRingBuffer_OverwriteMode_TryWriteLargerThanCapacity(t *testing.T) {
 		})
 	}
 }
+
+func TestRingBuffer_grow(t *testing.T) {
+	tests := []struct {
+		name        string
+		initial     []byte
+		size        int
+		prefill     string
+		read        int
+		beforeWrite string
+		grow        int
+		append      string
+		wantBefore  string
+		wantAfter   string
+		blocking    bool
+		overwrite   bool
+	}{
+		{"empty", nil, 4, "", 0, "", 4, "abcdef", "", "abcdef", false, false},
+		{"zero", nil, 4, "", 0, "", 0, "abcd", "", "abcd", false, false},
+		{"partial_contiguous", nil, 4, "ab", 0, "", 4, "cdef", "ab", "abcdef", false, false},
+		{"full_aligned", nil, 4, "abcd", 0, "", 2, "ef", "abcd", "abcdef", false, false},
+		{"full_wrapped", nil, 4, "abcd", 2, "ef", 4, "gh", "cdef", "cdefgh", false, false},
+		{"partial_wrapped", nil, 4, "abc", 1, "", 4, "defg", "bc", "bcdefg", false, false},
+		{"grow_zero_full", nil, 4, "abcd", 0, "", 0, "", "abcd", "abcd", false, false},
+		{"grow_from_zero", nil, 0, "", 0, "", 4, "abc", "", "abc", false, false},
+		{"new_buffer", []byte("wxyz"), 0, "wxyz", 0, "", 3, "ab", "wxyz", "wxyzab", false, false},
+		{"new_buffer_empty", []byte("wxyz"), 0, "", 0, "", 3, "ab", "", "ab", false, false},
+		{"blocking", nil, 4, "ab", 0, "", 4, "cdef", "ab", "abcdef", true, false},
+		{"overwrite", nil, 4, "abcd", 0, "", 2, "ef", "abcd", "abcdef", false, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var rb *RingBuffer
+			if tt.initial != nil {
+				rb = NewBuffer(tt.initial)
+			} else {
+				rb = New(tt.size)
+			}
+			if tt.blocking {
+				rb.SetBlocking(true)
+			}
+			if tt.overwrite {
+				rb.SetOverwrite(true)
+			}
+			if tt.prefill != "" {
+				if _, err := rb.Write([]byte(tt.prefill)); err != nil {
+					t.Fatalf("prefill: %v", err)
+				}
+			}
+			if tt.read > 0 {
+				buf := make([]byte, tt.read)
+				if n, err := rb.Read(buf); n != tt.read || err != nil {
+					t.Fatalf("Read = %d, %v; want %d, nil", n, err, tt.read)
+				}
+			}
+			if tt.beforeWrite != "" {
+				if _, err := rb.Write([]byte(tt.beforeWrite)); err != nil {
+					t.Fatalf("write before grow: %v", err)
+				}
+			}
+
+			oldSize := rb.size
+			rb.grow(tt.grow)
+
+			wantCap := oldSize + tt.grow
+			if rb.size != wantCap || rb.Capacity() != wantCap {
+				t.Fatalf("size = %d, Capacity = %d; want %d", rb.size, rb.Capacity(), wantCap)
+			}
+			if len(rb.buf) != wantCap || cap(rb.buf) < wantCap {
+				t.Fatalf("len(buf) = %d, cap(buf) = %d; want len %d, cap >= %d", len(rb.buf), cap(rb.buf), wantCap, wantCap)
+			}
+			if got := string(rb.Bytes(nil)); got != tt.wantBefore {
+				t.Fatalf("Bytes after grow = %q, want %q (raw %v)", got, tt.wantBefore, rb.buf)
+			}
+			if got := rb.Length(); got != len(tt.wantBefore) {
+				t.Fatalf("Length = %d, want %d", got, len(tt.wantBefore))
+			}
+			if got := rb.Free(); got != wantCap-len(tt.wantBefore) {
+				t.Fatalf("Free = %d, want %d", got, wantCap-len(tt.wantBefore))
+			}
+			if got := rb.IsFull(); got != (wantCap > 0 && len(tt.wantBefore) == wantCap) {
+				t.Fatalf("IsFull = %v", got)
+			}
+
+			if tt.append != "" {
+				if n, err := rb.Write([]byte(tt.append)); n != len(tt.append) || err != nil {
+					t.Fatalf("Write = %d, %v; want %d, nil", n, err, len(tt.append))
+				}
+			}
+			if got := string(rb.Bytes(nil)); got != tt.wantAfter {
+				t.Fatalf("Bytes after Write = %q, want %q (raw %v)", got, tt.wantAfter, rb.buf)
+			}
+			all := make([]byte, rb.Length())
+			if n, err := rb.Read(all); err != nil || n != len(tt.wantAfter) || string(all[:n]) != tt.wantAfter {
+				t.Fatalf("Read = %q, %d, %v; want %q", all[:n], n, err, tt.wantAfter)
+			}
+			if !rb.IsEmpty() {
+				t.Fatal("IsEmpty = false after reading all data")
+			}
+		})
+	}
+}
+
+func TestRingBuffer_growUnblocksWriter(t *testing.T) {
+	rb := New(2).SetBlocking(true).WithTimeout(2 * time.Second)
+	defer rb.CloseWithError(nil)
+
+	if _, err := rb.Write([]byte("ab")); err != nil {
+		t.Fatalf("fill: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := rb.Write([]byte("cd"))
+		done <- err
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	rb.Grow(2)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("writer did not resume after Grow: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer stayed blocked after Grow")
+	}
+	if got := string(rb.Bytes(nil)); got != "abcd" {
+		t.Fatalf("Bytes = %q, want %q", got, "abcd")
+	}
+}
+
+func TestRingBuffer_growRepeated(t *testing.T) {
+	rb := New(2)
+	if _, err := rb.Write([]byte("ab")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	for _, n := range []int{3, 5, 1} {
+		rb.grow(n)
+	}
+	if got := rb.Capacity(); got != 11 {
+		t.Fatalf("Capacity = %d, want 11", got)
+	}
+	want := "abcdefghijk"
+	if _, err := rb.Write([]byte("cdefghijk")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if got := string(rb.Bytes(nil)); got != want {
+		t.Fatalf("Bytes = %q, want %q (raw %v)", got, want, rb.buf)
+	}
+}
+
+func TestRingBuffer_GrowConcurrent(t *testing.T) {
+	rb := New(4)
+	if _, err := rb.Write([]byte("ab")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			rb.Grow(2)
+		})
+	}
+	wg.Wait()
+
+	if got := rb.Capacity(); got != 20 {
+		t.Fatalf("Capacity = %d, want 20", got)
+	}
+	if got := string(rb.Bytes(nil)); got != "ab" {
+		t.Fatalf("Bytes = %q, want %q (raw %v)", got, "ab", rb.buf)
+	}
+	if _, err := rb.Write([]byte(strings.Repeat("x", 18))); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	all := make([]byte, rb.Length())
+	if n, err := rb.Read(all); err != nil || n != 20 || string(all) != "ab"+strings.Repeat("x", 18) {
+		t.Fatalf("Read = %q, %d, %v", all[:n], n, err)
+	}
+}
