@@ -7,7 +7,6 @@ package ringbuffer
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"sync"
 	"time"
