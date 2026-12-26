@@ -593,6 +593,7 @@ func (r *RingBuffer) ReadFrom(rd io.Reader) (n int64, err error) {
 			toRead = r.buf[r.w:r.r]
 		}
 		startW := r.w
+		size := r.size
 		gen := r.generation
 		r.mu.Unlock()
 
@@ -608,13 +609,21 @@ func (r *RingBuffer) ReadFrom(rd io.Reader) (n int64, err error) {
 			r.mu.Unlock()
 			continue
 		}
-		if rerr != nil && rerr != io.EOF {
-			// Keep the bytes that came with the error.
-			if nr > 0 {
+		// Commit, also when the bytes came with an error.
+		if nr > 0 {
+			if r.size == size {
+				// writeMu keeps us the only writer, so startW == r.w still holds.
 				r.w = (startW + nr) % r.size
 				r.isFull = r.r == r.w
-				n += int64(nr)
+			} else {
+				// Grow() moved the data to a new buffer while we were blocked in
+				// rd.Read, so the bytes are in the old one. Copy them over. They
+				// always fit: they fitted before, and Grow only adds space.
+				r.write(toRead[:nr]) //nolint errcheck
 			}
+			n += int64(nr)
+		}
+		if rerr != nil && rerr != io.EOF {
 			err = r.setErr(rerr, true)
 			r.mu.Unlock()
 			break
@@ -629,10 +638,6 @@ func (r *RingBuffer) ReadFrom(rd io.Reader) (n int64, err error) {
 		}
 		zeroReads = 0
 
-		// Commit. writeMu keeps us the only writer, so startW == r.w still holds.
-		r.w = (startW + nr) % r.size
-		r.isFull = r.r == r.w && nr > 0
-		n += int64(nr)
 		r.writeCond.Broadcast()
 		r.signalNotify()
 		eof := rerr == io.EOF
@@ -943,6 +948,8 @@ func (r *RingBuffer) Length() int {
 
 // Capacity returns the size of the underlying buffer.
 func (r *RingBuffer) Capacity() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return r.size
 }
 
