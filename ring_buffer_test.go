@@ -25,6 +25,21 @@ func TestRingBuffer_interface(t *testing.T) {
 	var _ io.ByteWriter = rb
 }
 
+func TestRingBuffer_ReadByteAfterCloseWriter(t *testing.T) {
+	rb := New(1)
+	if err := rb.WriteByte('a'); err != nil {
+		t.Fatal(err)
+	}
+	rb.CloseWriter()
+
+	if b, err := rb.ReadByte(); b != 'a' || err != nil {
+		t.Fatalf("last byte: got %q, %v; want a, nil", b, err)
+	}
+	if _, err := rb.ReadByte(); err != io.EOF {
+		t.Fatalf("after last byte: got %v, want EOF", err)
+	}
+}
+
 func TestRingBuffer_ReadByteUnblocksWriter(t *testing.T) {
 	rb := New(1).SetBlocking(true).WithTimeout(time.Second)
 	defer rb.CloseWithError(io.ErrClosedPipe)
