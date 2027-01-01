@@ -393,7 +393,8 @@ func (r *RingBuffer) ReadByte() (b byte, err error) {
 	if r.block {
 		r.readCond.Broadcast()
 	}
-	return b, r.readErr(true)
+	// io.ByteReader reports EOF only when no byte was consumed.
+	return b, nil
 }
 
 // checkWriteErr checks if the buffer has an error that should prevent writes.
