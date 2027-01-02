@@ -64,6 +64,7 @@ type RingBuffer struct {
 	writeCond  *sync.Cond    // Signaled when data has been written.
 	notify     chan struct{} // Signaled when data is written or state changes; see Notify.
 	generation int64         // Incremented on Reset() to invalidate current waiters
+	sending    bool          // WriteTo is in w.Write with a slice of buf, without holding mu
 }
 
 // New returns a new RingBuffer whose buffer has the given size.
@@ -691,10 +692,13 @@ func (r *RingBuffer) WriteTo(w io.Writer) (n int64, err error) {
 		if len(toWrite) > maxWrite {
 			toWrite = toWrite[:maxWrite]
 		}
+		gen := r.generation
+		r.sending = true
 		// Unlock while reading
 		r.mu.Unlock()
 		nr, werr := w.Write(toWrite)
 		r.mu.Lock()
+		r.sending = false
 		if werr != nil {
 			n += int64(nr)
 			err = r.setErr(werr, true)
@@ -704,6 +708,13 @@ func (r *RingBuffer) WriteTo(w io.Writer) (n int64, err error) {
 			n += int64(nr)
 			err = r.setErr(io.ErrShortWrite, true)
 			break
+		}
+		if r.generation != gen {
+			// Reset() happened while we were blocked in w.Write. The bytes are
+			// written, so count them, but the read pointer now belongs to the
+			// fresh state and must not move.
+			n += int64(nr)
+			continue
 		}
 		r.r += nr
 		if r.r == r.size {
@@ -1103,6 +1114,12 @@ func (r *RingBuffer) Reset() {
 		r.readCond.Broadcast()
 		r.writeCond.Broadcast()
 		r.signalNotify()
+		if r.sending {
+			// WriteTo is still sending from the old buffer. Leave it that one, so
+			// that new writes do not change the bytes under it.
+			r.buf = make([]byte, r.size)
+			r.sending = false
+		}
 		r.r = 0
 		r.w = 0
 		r.err = nil
